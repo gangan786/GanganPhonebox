@@ -206,7 +206,9 @@ builder.Services.AddSingleton<SteamLibrary>();
 builder.Services.AddSingleton(sp => new GameCovers(sp.GetRequiredService<ILogger<GameCovers>>(),
     wanted: () => GameCovers.WantedBy(sp.GetRequiredService<ConfigStore>().Get())));
 builder.Services.AddSingleton<OtherGames>();
-builder.Services.AddSingleton(sp => new LyricsService(sp.GetRequiredService<ConfigStore>(), sp.GetRequiredService<ILogger<LyricsService>>()));
+builder.Services.AddSingleton(sp => new LyricsService(sp.GetRequiredService<ConfigStore>(), sp.GetRequiredService<ILogger<LyricsService>>(),
+    // 网易云是首选源(公开接口, 免登录); PHONEBOX_LYRICS_NETEASE=0 可关掉, 只留 LRCLIB
+    netease: Environment.GetEnvironmentVariable("PHONEBOX_LYRICS_NETEASE") == "0" ? null : new NetEaseLyrics()));
 AddMonitor<BatteryMonitor>(builder.Services);
 AddMonitor<RuleEngine>(builder.Services);
 AddMonitor<ChargeGuard>(builder.Services);

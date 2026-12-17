@@ -34,12 +34,16 @@ public sealed partial class LyricsService : IDisposable
     private readonly Dictionary<string, Task<LyricsResult>> _pending = []; // the lookup under way per song, under _gate
     private int _failures;   // failed lookups in a row
     private long _quietUntil; // no request to LRCLIB before this (clock ms), after a failure
+    private readonly NetEaseLyrics? _netease; // the first source: NetEase Cloud Music, when it is not turned off
+    private const long NetEaseKeepMs = 6 * 3600_000L; // a NetEase hit is kept as long as a LRCLIB one
 
-    public LyricsService(ConfigStore config, ILogger<LyricsService> log, HttpMessageHandler? handler = null, Func<long>? clock = null)
+    public LyricsService(ConfigStore config, ILogger<LyricsService> log, HttpMessageHandler? handler = null, Func<long>? clock = null,
+        NetEaseLyrics? netease = null)
     {
         _config = config;
         _log = log;
         _clock = clock ?? (() => Environment.TickCount64);
+        _netease = netease; // 由 Program 注入: 生产环境传入, 单元测试不传就只走 LRCLIB
         _http = new HttpClient(handler ?? new SocketsHttpHandler
         {
             PooledConnectionLifetime = TimeSpan.FromMinutes(10), AllowAutoRedirect = false,
@@ -115,6 +119,22 @@ public sealed partial class LyricsService : IDisposable
     {
         LyricsResult result;
         long keep;
+        // 首选网易云: 命中(带时间轴的歌词或纯音乐标记)即返回; 未命中/失败才落到下面的 LRCLIB。
+        // 这里在 LRCLIB 的退避检查之前: LRCLIB 被限流时网易云照常可用
+        if (_netease is not null)
+        {
+            LyricsResult? first = null;
+            try
+            {
+                first = await _netease.TryAsync(title, artist, album, seconds, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                // 网易云接口是非官方的, 出错不算失败计数, 只是降级
+                _log.LogInformation("lyrics: NetEase lookup failed ({Msg}); trying LRCLIB", ex.GetBaseException().Message);
+            }
+            if (first is not null) return Remember(title, artist, album, seconds, first, NetEaseKeepMs, combined);
+        }
         // LRCLIB failed a moment ago: no request until the back-off is over; the song is asked again after it
         if (PausedFor() is > 0 and var quiet) return Remember(title, artist, album, seconds, new LyricsResult("error"), quiet, combined);
         try
@@ -393,7 +413,11 @@ public sealed partial class LyricsService : IDisposable
     [GeneratedRegex(@"\s+")]
     private static partial Regex Spaces();
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _http.Dispose();
+        _netease?.Dispose();
+    }
 }
 
 /// <summary>A lookup that reached a back-off started by another one (LRCLIB is left alone for <see cref="LeftMs"/>).</summary>
