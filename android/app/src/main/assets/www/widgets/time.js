@@ -1,4 +1,4 @@
-import { $, I18n, LOCALE, PREVIEW, alarmWake, api, bridge, buildLayout, buzz, cfg, cfgVersion, chime, clockPeriod, configMark, configReadSince, eInk, fmtClock, fmtDur, fmtTime, h, en, haptic, icon, idle, labelled, loadConfig, localWriteStored, pad, r1, rich, store, t, tick, toast, tp } from '../main.js';
+import { $, I18n, LOCALE, PREVIEW, alarmWake, api, bridge, buildLayout, buzz, cfg, cfgVersion, chime, clockPeriod, configMark, configReadSince, eInk, fmtClock, fmtDur, fmtTime, h, en, haptic, icon, idle, labelled, loadConfig, localWriteStored, pad, r1, rich, safeFetch, store, t, tick, toast, tp } from '../main.js';
 import { W } from '../registry.js';
 import { dialEl, lines } from './helpers.js';
 const tr = (...args) => t(...args); // some widgets below name a local `t` (a timer element), which hides the translator
@@ -353,6 +353,7 @@ W.breathe = {
   },
 };
 
+// Offline fallback for the quote widget: online it asks Hitokoto (一言) when the widget has no quotes of its own.
 export const QUOTES = [
   ['The best way out is always through.', 'Robert Frost'],
   ['Simplicity is the ultimate sophistication.', 'Leonardo da Vinci'],
@@ -378,27 +379,105 @@ export const QUOTES = [
   ['A journey of a thousand miles begins with a single step.', 'Laozi'],
 ];
 
+const HITOKOTO_KEY = 'nc:hitokoto';
+let hitokotoFlight = null; // one sentence request at a time, shared by every quote widget on this panel
+/** The sentence API needs no token. The last answer is kept in localStorage so a quote is shown offline and at start. */
+const askHitokoto = () => {
+  if (hitokotoFlight) return hitokotoFlight;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 8000);
+  hitokotoFlight = (async () => {
+    try {
+      const res = await safeFetch('https://v1.hitokoto.cn/?encode=json', { signal: ctl.signal, cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const d = await res.json();
+      const text = String(d?.hitokoto ?? '').trim();
+      if (!text) throw new Error('empty');
+      const item = { id: String(d.uuid || text), text, author: String(d.from_who || d.from || '').trim(), at: Date.now() };
+      store.set(HITOKOTO_KEY, item);
+      return item;
+    } finally {
+      clearTimeout(timer);
+      hitokotoFlight = null;
+    }
+  })();
+  return hitokotoFlight;
+};
+
 W.quote = {
   needs: ['tick'],
   create(box, { o }) {
     const custom = lines(o.quotes, []).map((l) => { const i = l.lastIndexOf(' — '); return i > 0 ? [l.slice(0, i), l.slice(i + 3)] : [l, '']; });
-    const list = custom.length ? custom : QUOTES;
     const mins = Math.max(1, Number(o.minutes) || 30);
     const q = h('div', 'qt-q'), a = h('div', 'qt-a');
     const mark = h('div', 'qt-mark', '“');
     mark.setAttribute('aria-hidden', 'true');
     box.append(mark, q, a);
-    let offset = 0, shown = -1;
-    const pick = () => {
-      const idx = (Math.floor(Date.now() / (mins * 60000)) + offset) % list.length;
-      if (idx === shown) return;
-      shown = idx;
-      q.textContent = list[idx][0];
-      a.textContent = list[idx][1] ? '— ' + list[idx][1] : '';
-      box.style.setProperty('--qf', list[idx][0].length < 40 ? 1.25 : list[idx][0].length < 80 ? 1 : 0.8);
+    const show = (text, author) => {
+      q.textContent = text;
+      a.textContent = author ? '— ' + author : '';
+      box.style.setProperty('--qf', text.length < 40 ? 1.25 : text.length < 80 ? 1 : 0.8);
     };
-    box.addEventListener('click', () => { haptic(); offset++; pick(); });
-    return { update: pick };
+    // Quotes of one's own keep the old clock-bucket rotation and never touch the network.
+    if (custom.length) {
+      let offset = 0, shown = -1;
+      const pick = () => {
+        const idx = (Math.floor(Date.now() / (mins * 60000)) + offset) % custom.length;
+        if (idx === shown) return;
+        shown = idx;
+        show(custom[idx][0], custom[idx][1]);
+      };
+      box.addEventListener('click', () => { haptic(); offset++; pick(); });
+      return { update: pick };
+    }
+    // Hitokoto (一言): https://developer.hitokoto.cn/sentence/ . The sentence API needs no token and sends no text from
+    // this phone; the answer is kept in localStorage so the widget still has a quote offline and after a restart.
+    const period = mins * 60000;
+    let remote = store.get(HITOKOTO_KEY, null);
+    if (!remote || typeof remote.text !== 'string' || !remote.text) remote = null;
+    let shown = '', busy = false, next = remote?.at ? remote.at + period : 0, lastTap = 0;
+    const use = (item) => {
+      if (item.id === shown) return;
+      shown = item.id;
+      show(item.text, item.author);
+    };
+    const fallback = () => {
+      const idx = Math.floor(Date.now() / period) % QUOTES.length;
+      use({ id: 'builtin:' + idx, text: QUOTES[idx][0], author: QUOTES[idx][1] });
+    };
+    const load = async () => {
+      if (busy) return false;
+      busy = true;
+      try {
+        const item = await askHitokoto();
+        remote = item;
+        use(item);
+        next = Date.now() + period;
+        return true;
+      } catch (_) {
+        // Keep the last quote (or a built-in one) and try again in a minute, not after the whole period.
+        if (!remote) fallback();
+        next = Date.now() + 60_000;
+        return false;
+      } finally {
+        busy = false;
+      }
+    };
+    if (remote) use(remote); else fallback();
+    box.addEventListener('click', () => {
+      haptic();
+      // At most one tap request a second: Hitokoto's sentence API allows two requests a second per client.
+      if (busy || Date.now() - lastTap < 1200) return;
+      lastTap = Date.now();
+      load();
+    });
+    return {
+      update() {
+        if (busy) return;
+        if (!remote) fallback(); // rotate the built-in fallback while the API is unreachable
+        if (Date.now() >= next) load();
+      },
+    };
   },
 };
 
